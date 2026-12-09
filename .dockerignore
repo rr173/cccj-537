@@ -1,0 +1,7 @@
+# Keep the Docker build context (repository root) small and free of local
+# runtime evidence / caches used by the process-based verification path.
+quota_migration/.run/
+quota_migration/**/__pycache__/
+**/__pycache__/
+*.pyc
+.git/

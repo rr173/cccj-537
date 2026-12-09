@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Stable operator entry point for the online tenant quota migration CLI.
+# Usage: quota-migrate migrate --tenant a --source redis://... --target redis://... [options]
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="${HERE}${PYTHONPATH:+:${PYTHONPATH}}"
+exec python3 -m qm.migration.cli "$@"

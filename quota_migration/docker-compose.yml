@@ -1,0 +1,275 @@
+# Containerized topology for the two-tenant online quota migration scenario.
+#
+#   redis-a            source Redis of tenant A (independent container)
+#   redis-b            target Redis shared by A (tenant-scoped LIMITS_A) and B (LIMITS)
+#   app-a1, app-a2     tenant A collection API instances (>=2), reload independently
+#   app-b              tenant B collection API instance
+#   client-a1, a2, b   independent concurrent load client containers (>=2)
+#   driver             one-shot scenario orchestrator + built-in verifier
+#   verifier           independent log/Redis acceptance checker
+#
+# Canonical run:  ./run_compose.sh
+# Manual migration CLI:
+#   docker compose run --rm migrator migrate --tenant a \
+#     --source redis://redis-a:6379/0 --target redis://redis-b:6379/0 \
+#     --source-prefix LIMITS --target-prefix LIMITS_A \
+#     --app-urls http://app-a1:8080,http://app-a2:8080 \
+#     --wait-reloaded-prefix LIMITS_A
+#
+# The build context is the repository root (..) so the checked-out `limits`
+# package is used directly.
+
+name: qm-quota-migration
+
+x-quota-image: &quota-image
+  image: qm-quota-app:latest
+  build:
+    context: ..
+    dockerfile: quota_migration/deploy/Dockerfile
+
+x-app-env: &app-env
+  MIGRATION_TOKEN: quota-migrate-token
+  QM_LOG_LEVEL: INFO
+
+services:
+  redis-a:
+    image: redis:7-alpine
+    container_name: qm-redis-a
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: "1s"
+      timeout: "2s"
+      retries: 30
+    networks: [quota-net]
+    ports:
+      - "16379:6379"
+
+  redis-b:
+    image: redis:7-alpine
+    container_name: qm-redis-b
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: "1s"
+      timeout: "2s"
+      retries: 30
+    networks: [quota-net]
+    ports:
+      - "16380:6379"
+
+  app-a1:
+    <<: *quota-image
+    container_name: qm-app-a1
+    command: ["python", "-m", "qm.server"]
+    environment:
+      <<: *app-env
+      TENANT_ID: a
+      INSTANCE_ID: app-a1
+      REDIS_URI: redis://redis-a:6379/0
+      KEY_PREFIX: LIMITS
+      PORT: "8080"
+    depends_on:
+      redis-a:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: "1s"
+      timeout: "3s"
+      retries: 30
+    networks: [quota-net]
+    ports:
+      - "18081:8080"
+
+  app-a2:
+    <<: *quota-image
+    container_name: qm-app-a2
+    command: ["python", "-m", "qm.server"]
+    environment:
+      <<: *app-env
+      TENANT_ID: a
+      INSTANCE_ID: app-a2
+      REDIS_URI: redis://redis-a:6379/0
+      KEY_PREFIX: LIMITS
+      PORT: "8080"
+    depends_on:
+      redis-a:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: "1s"
+      timeout: "3s"
+      retries: 30
+    networks: [quota-net]
+    ports:
+      - "18082:8080"
+
+  app-b:
+    <<: *quota-image
+    container_name: qm-app-b
+    command: ["python", "-m", "qm.server"]
+    environment:
+      <<: *app-env
+      TENANT_ID: b
+      INSTANCE_ID: app-b
+      REDIS_URI: redis://redis-b:6379/0
+      KEY_PREFIX: LIMITS
+      PORT: "8080"
+    depends_on:
+      redis-b:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: "1s"
+      timeout: "3s"
+      retries: 30
+    networks: [quota-net]
+    ports:
+      - "18083:8080"
+
+  client-a1:
+    <<: *quota-image
+    container_name: qm-client-a1
+    command: ["python", "-m", "qm.clients.loadgen"]
+    environment:
+      CLIENT_ID: client-a1
+      TENANT: a
+      APP_URLS: http://app-a1:8080,http://app-a2:8080
+      LOG_DIR: /logs
+      CONTROL_FILE: /logs/control.json
+      WORKERS: "8"
+      WAIT_FOR_APPS: "1"
+      WAIT_FOR_CONTROL: "1"
+      CONTROL_WAIT_TIMEOUT: "240"
+      APP_WAIT_TIMEOUT: "60"
+    volumes: [quota-logs:rw]
+    depends_on:
+      app-a1:
+        condition: service_healthy
+      app-a2:
+        condition: service_healthy
+    networks: [quota-net]
+    restart: "no"
+
+  client-a2:
+    <<: *quota-image
+    container_name: qm-client-a2
+    command: ["python", "-m", "qm.clients.loadgen"]
+    environment:
+      CLIENT_ID: client-a2
+      TENANT: a
+      APP_URLS: http://app-a1:8080,http://app-a2:8080
+      LOG_DIR: /logs
+      CONTROL_FILE: /logs/control.json
+      WORKERS: "8"
+      WAIT_FOR_APPS: "1"
+      WAIT_FOR_CONTROL: "1"
+      CONTROL_WAIT_TIMEOUT: "240"
+      APP_WAIT_TIMEOUT: "60"
+    volumes: [quota-logs:rw]
+    depends_on:
+      app-a1:
+        condition: service_healthy
+      app-a2:
+        condition: service_healthy
+    networks: [quota-net]
+    restart: "no"
+
+  client-b:
+    <<: *quota-image
+    container_name: qm-client-b
+    command: ["python", "-m", "qm.clients.loadgen"]
+    environment:
+      CLIENT_ID: client-b
+      TENANT: b
+      APP_URLS: http://app-b:8080
+      LOG_DIR: /logs
+      CONTROL_FILE: /logs/control.json
+      WORKERS: "8"
+      WAIT_FOR_APPS: "1"
+      WAIT_FOR_CONTROL: "1"
+      CONTROL_WAIT_TIMEOUT: "240"
+      APP_WAIT_TIMEOUT: "60"
+    volumes: [quota-logs:rw]
+    depends_on:
+      app-b:
+        condition: service_healthy
+    networks: [quota-net]
+    restart: "no"
+
+  # One-shot orchestrator: seeds, drives staggered reloads + migration + races,
+  # shuts redis-a down and runs the verifier in-process. Started by run_compose.sh.
+  driver:
+    <<: *quota-image
+    container_name: qm-driver
+    command:
+      - python
+      - -m
+      - qm.verifier.scenario
+      - --mode
+      - compose
+      - --logs-dir
+      - /logs
+      - --source-url
+      - redis://redis-a:6379/0
+      - --target-url
+      - redis://redis-b:6379/0
+      - --apps-a
+      - http://app-a1:8080,http://app-a2:8080
+      - --app-b
+      - http://app-b:8080
+      - --timing
+      - ${QM_TIMING:-normal}
+      - --no-spawn-clients
+    environment:
+      <<: *app-env
+    volumes: [quota-logs:rw]
+    depends_on:
+      redis-a:
+        condition: service_healthy
+      redis-b:
+        condition: service_healthy
+      app-a1:
+        condition: service_healthy
+      app-a2:
+        condition: service_healthy
+      app-b:
+        condition: service_healthy
+    networks: [quota-net]
+    restart: "no"
+    profiles: ["driver"]
+
+  # Independent checker; run by run_compose.sh after the driver.
+  verifier:
+    <<: *quota-image
+    command:
+      - python
+      - -m
+      - qm.verifier.verify
+      - --logs-dir
+      - /logs
+      - --target-redis
+      - redis://redis-b:6379/0
+      - --source-redis
+      - redis://redis-a:6379/0
+    volumes: [quota-logs:rw]
+    depends_on:
+      redis-b:
+        condition: service_healthy
+    networks: [quota-net]
+    restart: "no"
+    profiles: ["verify"]
+
+  # Manual migration CLI (see README).
+  migrator:
+    <<: *quota-image
+    command: ["python", "-m", "qm.migration.cli", "--help"]
+    networks: [quota-net]
+    profiles: ["tools"]
+
+networks:
+  quota-net:
+    driver: bridge
+
+volumes:
+  quota-logs:
