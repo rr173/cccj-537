@@ -1537,6 +1537,39 @@ class FileStorage(Storage, MovingWindowSupport):
     read_snapshot = snapshot  # type: ignore[assignment]
     get_snapshot = snapshot  # type: ignore[assignment]
 
+    def capture_committed_state(self) -> dict[str, bytes]:
+        """Capture one consistent committed state for an external backup.
+
+        Runs inside the normal ``RLock + flock`` transaction, so both framed
+        logs are first synchronized with every other process and the returned
+        bytes describe a single linearization point: one committed prefix of
+        ``window.log``, one committed prefix of ``requests.log`` and the
+        matching ``state.json`` contents. Only scan-valid (length + CRC32)
+        prefixes are returned; a torn tail left by a crashed writer is never
+        part of the capture, and no backup can therefore treat a partial
+        update as committed.
+
+        Returns a mapping of the business file name (``window.log``,
+        ``requests.log``, ``state.json``) to its exact committed bytes.
+        """
+
+        with self._txn():
+            captured: dict[str, bytes] = {}
+            window_data = self._read_log_bytes()
+            _frames, window_valid = scan_frames(window_data)
+            captured[LOG_NAME] = window_data[:window_valid]
+
+            ledger_data = self._read_bytes_locked(self._ledger_path)
+            _ledger_frames, ledger_valid = scan_ledger_frames(ledger_data)
+            captured[LEDGER_NAME] = ledger_data[:ledger_valid]
+
+            try:
+                with open(self._state_path, "rb") as handle:
+                    captured[STATE_NAME] = handle.read()
+            except FileNotFoundError:
+                captured[STATE_NAME] = b""
+            return captured
+
     # -- reclamation / compaction -------------------------------------------
 
     def _rewrite_log_locked(self, new_events: dict[str, list[Frame]]) -> None:
@@ -1634,6 +1667,41 @@ class FileStorage(Storage, MovingWindowSupport):
     ) -> CompactionResult:
         """Drop frames older than ``window`` (or the tracked max window)."""
         return self.compact(now=now, retention_seconds=window)
+
+    # -- backup / restore -----------------------------------------------------
+
+    def backup(
+        self,
+        media_directory: str | Path,
+        point_name: str,
+        **backup_options: Any,
+    ):
+        """Create a recovery point of this directory on an independent medium.
+
+        Thin wrapper around :func:`limits.storage.backup.backup_storage`; see
+        that function for the crash-safety, incrementality and consistency
+        guarantees.
+        """
+        from .backup import backup_storage
+
+        return backup_storage(self, media_directory, point_name, **backup_options)
+
+    @staticmethod
+    def restore(
+        media_directory: str | Path,
+        point_name: str,
+        target_directory: str | Path,
+        **restore_options: Any,
+    ):
+        """Rebuild an empty business directory from one recovery point.
+
+        Thin wrapper around :func:`limits.storage.backup.restore_backup`.
+        """
+        from .backup import restore_backup
+
+        return restore_backup(
+            media_directory, point_name, target_directory, **restore_options
+        )
 
     # -- two-level reservation / settlement ---------------------------------
 

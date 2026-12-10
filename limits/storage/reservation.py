@@ -259,6 +259,32 @@ class ReservationQuota:
 
     reclaim = compact
 
+    def backup(self, media_directory: str, point_name: str, **backup_options: Any):
+        """Write a recovery point of this business directory to a medium.
+
+        The captured ledger keeps every reserve/settle verdict, so request-id
+        retries on the restored standby replay the original decisions.
+        """
+        return self._storage.backup(media_directory, point_name, **backup_options)
+
+    @classmethod
+    def restore(
+        cls,
+        media_directory: str,
+        point_name: str,
+        target_directory: str,
+        *,
+        storage_options: dict[str, Any] | None = None,
+    ) -> ReservationQuota:
+        """Restore a recovery point into an empty directory and open the quota."""
+        result = FileStorage.restore(
+            media_directory,
+            point_name,
+            target_directory,
+            storage_options=storage_options,
+        )
+        return cls(storage=result.storage)
+
     def close(self) -> None:
         if self._owns_storage:
             self._storage.close()

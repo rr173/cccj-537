@@ -229,6 +229,36 @@ class PersistentMovingWindow:
     def reclaim(self):
         return self._storage.reclaim()
 
+    def backup(self, media_directory: str, point_name: str, **backup_options: Any):
+        """Write a recovery point of this quota directory to a separate medium."""
+        return self._storage.backup(media_directory, point_name, **backup_options)
+
+    @classmethod
+    def restore(
+        cls,
+        media_directory: str,
+        point_name: str,
+        target_directory: str,
+        limit: int = 100,
+        window_seconds: int | float = 1,
+        namespace: str = "LIMITER",
+        *,
+        storage_options: dict[str, Any] | None = None,
+    ) -> PersistentMovingWindow:
+        """Restore a recovery point into an empty directory and bind a quota."""
+        result = FileStorage.restore(
+            media_directory,
+            point_name,
+            target_directory,
+            storage_options=storage_options,
+        )
+        return cls(
+            limit=limit,
+            window_seconds=window_seconds,
+            namespace=namespace,
+            storage=result.storage,
+        )
+
     def clear(self, account: str) -> None:
         self._limiter.clear(self._item, account)
 

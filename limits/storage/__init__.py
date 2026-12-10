@@ -12,6 +12,23 @@ import limits
 from .._storage_scheme import SCHEMES
 from ..errors import ConfigurationError
 from ..typing import Any, TypeAlias, cast
+from .backup import (
+    BackupError,
+    BackupInProgressError,
+    BackupResult,
+    IncompleteRecoveryPointError,
+    RecoveryPointInfo,
+    RecoveryPointNotFoundError,
+    RestoreResult,
+    RestoreTargetError,
+    UnknownBackupFormatError,
+    backup_storage,
+    cleanup_incomplete_points,
+    delete_recovery_point,
+    inspect_recovery_point,
+    list_recovery_points,
+    restore_backup,
+)
 from .base import MovingWindowSupport, SlidingWindowCounterSupport, Storage
 from .file import (
     CompactionResult,
@@ -104,9 +121,15 @@ def storage_from_string(
 
 
 __all__ = [
+    "BackupError",
+    "BackupInProgressError",
+    "BackupResult",
     "CompactionResult",
     "DirectoryStorage",
     "FileStorage",
+    "IncompleteRecoveryPointError",
+    "LocalMovingWindow",
+    "LocalQuota",
     "LocalStorage",
     "MemcachedStorage",
     "MemoryStorage",
@@ -117,9 +140,9 @@ __all__ = [
     "PersistentMovingWindowStorage",
     "PersistentStorage",
     "PersistentWindow",
-    "LocalMovingWindow",
-    "LocalQuota",
     "QuotaRule",
+    "RecoveryPointInfo",
+    "RecoveryPointNotFoundError",
     "RedisClusterStorage",
     "RedisSentinelStorage",
     "RedisStorage",
@@ -127,11 +150,20 @@ __all__ = [
     "ReservationError",
     "ReservationQuota",
     "ReserveOutcome",
+    "RestoreResult",
+    "RestoreTargetError",
     "RuleSnapshot",
     "SettleOutcome",
     "SlidingWindowCounterSupport",
     "Storage",
+    "UnknownBackupFormatError",
     "WindowSnapshot",
+    "backup_storage",
+    "cleanup_incomplete_points",
+    "delete_recovery_point",
+    "inspect_recovery_point",
+    "list_recovery_points",
     "open_snapshot",
+    "restore_backup",
     "storage_from_string",
 ]

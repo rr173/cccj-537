@@ -207,7 +207,97 @@ else:
 增量同步他方追加的窗口帧与台账帧（含 inode 变更后的全量重建），查询只能
 看到已 `fsync` 提交的结果。
 
-## 7. 验收结果（本容器实测）
+## 7. 备份与恢复（恢复点 / Recovery Points）
+
+采集站把配额库放在本地盘，需要把恢复点定期带到备机。
+[`limits/storage/backup.py`](limits/storage/backup.py) 在不影响在线写入的前提下，
+把一个**完整提交状态**复制到独立介质上的命名恢复点；备机只靠该介质与恢复点名
+即可重建一个**空业务目录**并继续普通扣款、两级预留与结算。
+
+### 7.1 用法
+
+```python
+from limits.storage import backup_storage, restore_backup, FileStorage
+from limits.storage.reservation import ReservationQuota
+
+source = FileStorage("/var/lib/collector/quota")
+
+# 在独立介质（另一块盘 / 挂载的可移动介质）上创建命名恢复点，
+# 同一源库可在同一介质保留多个点。
+result = backup_storage(source, "/media/usb/quota-backups", "rp-2026-12-10-1")
+print(result.bytes_added, result.chunks_written, result.chunks_reused)
+
+# 备机：只凭介质与点名恢复到一个空目录，返回已打开的 FileStorage。
+restored = restore_backup(
+    "/media/usb/quota-backups", "rp-2026-12-10-1", "/var/lib/standby/quota"
+)
+standby = ReservationQuota(storage=restored.storage)
+# 原请求号重试仍返回原裁定；待结算预留保留原截止时间。
+outcome = standby.reserve("batch-001", station, device, amount=8, ttl_seconds=5)
+assert outcome.replayed
+```
+
+门面方法同样可用：`FileStorage.backup(media, name)` /
+`FileStorage.restore(media, name, target)`，以及
+`PersistentMovingWindow.backup/restore`、`ReservationQuota.backup/restore`。
+
+### 7.2 介质布局与提交协议
+
+介质目录（扁平、可同时承载同一源库的多个恢复点，甚至多个源库）：
+
+| 路径 | 作用 |
+| --- | --- |
+| `media.lock` | `flock` 互斥目标，串行化同一介质上的点创建 |
+| `index.json` | 恢复点目录（缓存，可由点目录权威重建，原子替换） |
+| `points/<name>/manifest.json` | 点描述符；**该文件存在即点已提交**（最后原子 rename） |
+| `blobs/ab/cdef…` | 内容寻址（SHA-256）、不可变的 32 KiB 数据块，全介质共享 |
+
+业务文件 `window.log`、`requests.log`、`state.json` 在备份时按 32 KiB 切块，
+只有介质上尚不存在的块才写入：第二次备份只需写新增日志的尾部块，天然增量。
+
+- **一个线性化点**：捕获在 `RLock + flock` 事务内执行（见
+  `FileStorage.capture_committed_state()`），先同步他方进程的追加，再取两条
+  日志各自**同一个提交状态下**的已提交前缀与对应 `state.json`；一次结算
+  （对两条额度线生效的单次台账追加）不可能被切在点的两边。
+- **断尾绝不入库**：两条日志都用与正常恢复相同的长度前缀 + CRC32 扫描，
+  只保存扫描有效的前缀；源库断电留下的部分字节在任何恢复点中都不被当作已提交。
+- **点之间互不影响**：块不可变且不重写；每个点有独立目录，manifest 最后
+  原子发布。点写入被打断时只留下无 manifest 的点目录，恢复时明确抛出
+  `IncompleteRecoveryPointError`；此前完成的点仍可独立恢复，清理
+  （`cleanup_incomplete_points`）或复用同名重试后可继续生成新点。
+- **恢复只依赖介质**：`restore_backup` 逐块校验 SHA-256 后在空目标目录内
+  重组出与捕获时逐字节一致的业务文件（先写 `*.restore.tmp` 再原子 rename，
+  失败即回滚），随后由 `FileStorage` 常规恢复流程打开。台账逐字节保留，
+  因此窗口用量按**原生效时间**计算、待结算预留保留**原截止时间**、已包含在
+  点中的预留/结算重试返回**原裁定**（即使对应窗口用量已被回收）。
+- **新旧点独立**：恢复较新的点后，仍可从同一介质恢复较早的点；点的删除
+  （`delete_recovery_point`）只移除该点目录，共享块保留。
+
+### 7.3 验收结果（本容器实测）
+
+- `tests/storage/test_backup.py`：21 个 pytest 用例全部通过，覆盖多点恢复、
+  原时间戳/原截止时间保持、回收后裁定重放、参数/用量冲突、块校验失败、
+  断尾排除、点写入中断、多进程一致性（每个点都是可扫描的完整提交前缀）、
+  结算不被切点、压缩不破坏旧点与增量上限。
+- `scripts/acceptance_backup.py`：按题设参数完整运行——源库先有 8192 笔
+  已结算采样请求（每笔独立生成 64 个十六进制字符请求号），第一次备份后，
+  6 个进程交错执行 24 笔普通扣款、8 笔新预留+结算与过期回收，再做第二次
+  备份并从同一介质恢复两个点：
+  - 第二次备份介质增量 **19,087 字节（约 18.6 KiB）**，远低于 128 KiB 上限
+    （第二次仅写 2 个新块、复用 109 个旧块）；
+  - 备机两条额度线与独立磁盘回放 oracle 完全一致；新扣款/结算按原定窗口
+    影响余量；抽样 200 个原始请求号与 8 个新请求号重试均返回原裁定；
+  - 人工制造源日志断尾与点写入中断：断尾不进入恢复点，未完成点被明确报告
+    不可恢复，已完成点照常恢复，清理后可继续创建新点。
+
+复现：
+
+```bash
+python3 -m pytest tests/storage/test_backup.py -o addopts=()
+python3 scripts/acceptance_backup.py            # 约 70 秒（8192 笔台账写盘）
+```
+
+## 8. 验收结果（本容器实测）
 
 - `tests/storage/test_file.py`：22 个 pytest 用例全部通过（0.5s 级，
   含重开原到期、断尾/垃圾恢复、线程竞速、快照钉时、压缩、门面）。
