@@ -132,6 +132,73 @@ In-Memory Storage
 -----------------
 The in-memory storage (:class:`~limits.storage.MemoryStorage`) takes no parameters so the only relevant value is :code:`memory://`
 
+Local Persistent File Storage
+-----------------------------
+The :class:`~limits.storage.FileStorage` backend keeps the moving-window
+history in a local directory with no external service. It implements the same
+:class:`~limits.storage.base.MovingWindowSupport` decision semantics as
+:class:`~limits.storage.MemoryStorage`, but every confirmed deduction is
+appended to a checksummed write-ahead log and fsynced before the call returns.
+Reopening the same directory restores the confirmed timestamps, so entries
+keep their original expiry instants (a restart does not reset the quota).
+
+The directory can be supplied as a plain path or through a URI using any of the
+``file``, ``dir``, ``directory``, ``local`` or ``persistent`` schemes::
+
+    from limits.storage import storage_from_string
+    from limits.strategies import MovingWindowRateLimiter
+    from limits import RateLimitItemPerSecond
+
+    storage = storage_from_string("file:///var/lib/collector/quota")
+    limiter = MovingWindowRateLimiter(storage)
+    rule = RateLimitItemPerSecond(100, namespace="COLLECT")  # 100 / 1 second
+
+    if limiter.hit(rule, "station-7"):
+        ...
+
+Equivalent explicit construction::
+
+    from limits.storage.file import FileStorage
+
+    storage = FileStorage("/var/lib/collector/quota")
+    # or FileStorage(directory="/var/lib/collector/quota", fsync=True)
+
+Concurrency is safe across threads and processes: an in-process re-entrant
+lock plus an ``flock(2)`` on the directory's ``lock`` file serialize the
+check-and-commit critical section, so two writers racing for the last unit of
+one account can never over-deduct. Rejected deductions write no records.
+
+Crash safety: each log frame has a length prefix and CRC32. A torn final
+update (partial bytes after a power loss or kill) fails validation and is
+discarded on recovery, while every fully committed frame is retained; the torn
+tail is truncated before new appends. Compaction rewrites the log atomically
+(``window.log.tmp`` + ``fsync`` + ``os.replace`` + directory fsync).
+
+Read-only snapshots pin both the committed state and the wall-clock instant
+at opening; later deductions, expirations and compaction never change them.
+Multiple snapshots may be open at once and closed independently::
+
+    snapshot = storage.snapshot()          # pinned state + time
+    snapshot.remaining("COLLECT/station-7/100/1/second", 100, 1)
+    snapshot.get_window_stats(rule, "station-7")
+    snapshot.close()
+
+Expired space is reclaimed with :meth:`~limits.storage.FileStorage.compact`
+(aliases ``reclaim`` / ``vacuum`` / ``reclaim_expired``); already-open
+snapshots keep reading from their immutable in-memory copies::
+
+    result = storage.compact()             # drop records older than the
+                                           # largest window used so far
+    storage.compact(retention_seconds=1)   # or an explicit retention
+
+A rule-bound convenience facade is available as
+:class:`~limits.storage.persistent.PersistentMovingWindow`
+(``PersistentMovingWindow(directory, limit=100, window_seconds=1)`` with
+``allow`` / ``remaining`` / ``snapshot`` / ``compact``). The end-to-end
+acceptance driver (16 accounts, 16000 allowed deductions, a kept-open
+snapshot, compaction and the 16 MiB directory bound) is
+``scripts/acceptance_persistent_window.py`` in the source checkout.
+
 Memcached Storage
 -----------------
 

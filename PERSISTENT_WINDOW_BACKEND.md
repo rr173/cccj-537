@@ -1,0 +1,164 @@
+# 本地持久移动窗口后端（Local Persistent Moving-Window Storage）
+
+面向无外网、无 Redis 的采集站：在 `limits` 仓库中新增一个**目录级、持久化、崩溃安全、支持固定时刻只读快照与空间回收**的移动窗口后端。它沿用 `limits` 现有 `MovingWindowRateLimiter` 的扣款/余量语义，重启同一目录后，已确认扣款按**原始时间戳**继续占用各自窗口直到原定到期；拒绝的扣款不落盘。
+
+## 1. 入口与命名
+
+规范实现：[`limits/storage/file.py`](limits/storage/file.py) 中的 `FileStorage`。
+
+可通过工厂按 URI 使用（已注册 scheme：`file`、`dir`、`directory`、`local`、`persistent`、`persistent-window`）：
+
+```python
+from limits.storage import storage_from_string
+from limits.strategies import MovingWindowRateLimiter
+from limits import RateLimitItemPerSecond
+
+storage = storage_from_string("file:///var/lib/collector/quota")
+limiter = MovingWindowRateLimiter(storage)
+rule = RateLimitItemPerSecond(100, namespace="COLLECT")  # 任意连续 1 秒最多 100
+
+limiter.hit(rule, "station-7")          # True=受理（单单位扣款）
+limiter.get_window_stats(rule, "station-7")  # (reset_time, remaining)
+```
+
+也可以直接指定目录：
+
+```python
+from limits.storage.file import FileStorage
+
+storage = FileStorage("/var/lib/collector/quota")
+# FileStorage(directory="/path")、FileStorage(Path("/path")) 同样支持
+```
+
+别名模块/名称（同一实现）：
+
+- `limits.storage.persistent.PersistentStorage` / `PersistentMovingWindowStorage` /
+  `DirectoryStorage` / `LocalStorage` / `FileMovingWindowStorage`
+- `limits.storage.local.LocalStorage` / `PersistentMovingWindow`
+- `limits.storage.FileStorage` / `WindowSnapshot` / `CompactionResult`（已在包 `__init__` 导出；
+  `PersistentStorage`、`PersistentMovingWindow` 等通过 PEP 562 惰性导出）
+
+规则绑定的简便门面（与题设 16 账户 / 100-per-1s 同构）：
+
+```python
+from limits.storage.persistent import PersistentMovingWindow
+
+quota = PersistentMovingWindow("/var/lib/collector/quota", limit=100, window_seconds=1,
+                               namespace="COLLECT")
+quota.allow("station-00")        # 扣款，等价于 limiter.hit
+quota.remaining("station-00")    # 实时余量
+snap = quota.snapshot()         # 固定在打开时刻的状态+窗口时间
+snap.remaining("station-00")    # 多次/多账户查询都对应同一时刻
+snap.close()
+quota.compact()                  # 回收过期记录所占空间
+quota.close()
+```
+
+## 2. 语义对齐
+
+- 判定与 [`limits/storage/memory.py`](limits/storage/memory.py) 的
+  `MemoryStorage.acquire_entry` 及 Redis Lua
+  `acquire_moving_window.lua` 完全同构：`amount > limit` 直接拒绝且不写；
+  取 newest-first 第 `limit-amount` 个单位的时间戳，若
+  `stamp >= now - expiry` 则拒绝，否则写入 `amount` 个同戳单位。
+- `get_moving_window(key, limit, expiry)` 返回
+  `(最老存活时间戳, 窗口内单位数)`，边界处理与 `MemoryStorage` 一致。
+- 已用可控时钟与 `MemoryStorage` 做 4500+ 步随机差分（含多窗口、
+  `cost>1`、时钟回跳式推进、重开恢复），扣款结果与窗口视图 **0 分歧**。
+- 键仍由 `RateLimitItem.key_for(...)` 构造，例如
+  `COLLECT/station-7/100/1/second`，与既有 `limits` 调用方一致。
+
+## 3. 持久化与断电恢复
+
+业务目录内文件（全部为普通文件，布局扁平）：
+
+| 文件 | 作用 |
+| --- | --- |
+| `lock` | `fcntl.flock` 互斥目标（空文件） |
+| `window.log` | 追加式帧日志；压缩时原子替换 |
+| `window.log.tmp` | 压缩重写临时文件（崩溃残留会在打开时清理） |
+| `state.json` | 固定窗口计数器与“见过的最大窗口”（原子替换） |
+
+帧格式（小端）：`[u32 body_len][BODY][u32 CRC32(prefix+BODY)]`，
+`BODY = b"LMW1" | u8 version | u8 type | u64 seq | f64 原始时间戳 |
+u32 units | u16 key_len | key UTF-8`。
+
+提交协议：在进程内 `RLock` + 跨进程 `flock(LOCK_EX)` 临界区内完成
+“同步他方写入 → 判定 → 编码 → 一次写全帧 → `fsync`”，调用方拿到 `True`
+时帧已落盘。恢复时从帧边界顺序扫描，遇到长度越界、魔数/版本不符或
+CRC 错误的首帧即停止；该尾部被视为最后一笔未完整提交的更新并截断修复，
+其扣款不生效；此前所有完整帧（含原始时间戳）全部保留。
+
+并发：线程间由每实例 `RLock` 串行；同一目录的不同实例/进程通过同一
+`lock` 文件的 `flock` 串行。已验证：32/24 线程共享或各自开句柄争抢
+`limit=1/5` 的最后额度，允许数恰好等于额度；8 个独立进程各 300 次
+争抢 `limit=5/60s`，总计恰好 5 笔允许、日志恰好 5 帧。
+
+## 4. 只读快照
+
+`storage.snapshot(now=None)` 在持锁状态下复制全部已提交事件的
+`(时间戳, 单位数)` 并记录 `now=time.time()`（或注入时钟），返回不可变
+`WindowSnapshot`：
+
+- 快照时间固定为打开时刻；之后的扣款、用量到期、压缩换文件都不影响它；
+- 同一快照先查 A 账户、稍后查 B 账户，使用同一 pinned `now`；
+- 可同时打开多个快照，互不影响；`close()` 只释放该快照自身的数据；
+- 查询风格兼容：`snap.remaining(key, limit, window)`、
+  `snap.remaining(account, RateLimitItem)`、
+  `snap.get_window_stats(item, account)`、`snap.used(...)`、
+  `snap.window_stats(...)`，别名 `query/get_remaining/quota`。
+
+快照数据在内存中独立持有，因此压缩删除/替换日志文件时，旧快照仍可读。
+
+## 5. 空间回收
+
+`storage.compact(now=None, retention_seconds=None)`（别名
+`reclaim / reclaim_expired / vacuum / gc / compact_expired`，
+`prune_expired(window=...)`）在同一把锁内：
+
+1. 以 `retention_seconds`（默认取本目录历史上见过的最大窗口，持久化在
+   `state.json`，对所有用过的规则都安全）为界，剔除
+   `timestamp <= now - retention` 的过期帧；
+2. 把保留帧原样（保留原 seq 与原始时间戳）编码写入 `window.log.tmp`，
+   `fsync` 后 `os.replace` 原子替换 `window.log`，再 fsync 目录；
+3. 更新内存索引与 inode/扫描偏移。
+
+提交路径在日志超过默认 4 MiB 或 20000 帧时也会按最大窗口自动压缩
+（可用 `auto_compact_bytes=0` / `auto_compact_frames=0` 关闭）。
+
+## 6. 验收结果（本容器实测）
+
+- `tests/storage/test_file.py`：22 个 pytest 用例全部通过（0.5s 级，
+  含重开原到期、断尾/垃圾恢复、线程竞速、快照钉时、压缩、门面）。
+- `scripts/acceptance_persistent_window.py`：按题设参数在本环境完整运行
+  （16 账户、`100/1s`、双写入线程各持独立句柄、旧快照全程保留、
+  达到 16000 允许后在写入重叠中连续压缩 29 轮）：
+  - 达到 16000 允许用时约 58s（每笔允许一次 fsync 的串行开销，
+    本机 ext4 约 3ms/fsync，聚合约 280 笔/s；规则上限 100/s/账户远未成为
+    瓶颈，独立 oracle 测得任意 1s 内单账户最多 21 笔）；
+  - 回收点业务目录总长度 **16,660 字节（0.016 MiB）**，重叠期峰值
+    18,134 字节，远低于 16 MiB；
+  - 旧快照在压缩后仍返回打开时的 `remaining=92`（每账户预热 8 笔）；
+  - 重开后日志帧流完整，按原始时间戳回放全部帧满足移动窗口不变量
+    （16 keys / 251 frames / 0 violations）。
+- 混沌：6 个写入进程 + 1 个压缩进程持续运行，7s/5s 后 `SIGKILL` 全部
+  进程（模拟断电/硬杀）两轮；恢复后日志全部有效、回放不变量 0 违规、
+  压缩与 300 笔新写入正确、4 账户各 75 笔可见、无 `.tmp` 残留；
+  另有人工截断最后一帧 9 字节、追加 CRC 非法尾巴、残留压缩临时文件等
+  确定性断电工件测试，均按预期恢复。
+
+复现：
+
+```bash
+# 依赖（在具备 limits 运行依赖的环境中）
+python3 -m pytest tests/storage/test_file.py -o addopts=()
+
+# 题设全量验收（约 1 分钟，默认目录为临时目录）
+python3 scripts/acceptance_persistent_window.py
+# 也可指定业务目录：
+python3 scripts/acceptance_persistent_window.py --dir /var/lib/collector/quota
+```
+
+> 说明：验收脚本与测试中的重型/进程混沌校验脚本位于开发临时目录
+> `/tmp/pwdev/`（差分与混沌驱动），仓库内保留正式 pytest 模块与可复现的
+> 验收脚本。

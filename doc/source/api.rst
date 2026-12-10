@@ -75,6 +75,18 @@ In-Memory Storage
 
 .. autoclass:: MemoryStorage
 
+Local Persistent File Storage
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. autoclass:: FileStorage
+   :members:
+
+.. autoclass:: WindowSnapshot
+   :members:
+
+.. autoclass:: CompactionResult
+   :members:
+
 Redis Storage
 ^^^^^^^^^^^^^
 .. autoclass:: RedisStorage

@@ -11,8 +11,9 @@ import limits
 
 from .._storage_scheme import SCHEMES
 from ..errors import ConfigurationError
-from ..typing import TypeAlias, cast
+from ..typing import Any, TypeAlias, cast
 from .base import MovingWindowSupport, SlidingWindowCounterSupport, Storage
+from .file import CompactionResult, FileStorage, WindowSnapshot, open_snapshot
 from .memcached import MemcachedStorage
 from .memory import MemoryStorage
 from .mongodb import MongoDBStorage, MongoDBStorageBase
@@ -21,6 +22,33 @@ from .redis_cluster import RedisClusterStorage
 from .redis_sentinel import RedisSentinelStorage
 
 StorageTypes: TypeAlias = "Storage | limits.aio.storage.Storage"
+
+#: Names provided by the optional :mod:`limits.storage.persistent` facade.
+_LAZY_PERSISTENT_EXPORTS = {
+    "PersistentStorage": ("limits.storage.persistent", "PersistentStorage"),
+    "PersistentMovingWindowStorage": (
+        "limits.storage.persistent",
+        "PersistentMovingWindowStorage",
+    ),
+    "PersistentMovingWindow": ("limits.storage.persistent", "PersistentMovingWindow"),
+    "PersistentWindow": ("limits.storage.persistent", "PersistentWindow"),
+    "LocalMovingWindow": ("limits.storage.persistent", "LocalMovingWindow"),
+    "LocalQuota": ("limits.storage.persistent", "LocalQuota"),
+    "DirectoryStorage": ("limits.storage.persistent", "DirectoryStorage"),
+    "LocalStorage": ("limits.storage.persistent", "LocalStorage"),
+    "RuleSnapshot": ("limits.storage.persistent", "RuleSnapshot"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_PERSISTENT_EXPORTS:
+        import importlib
+
+        module_name, attr = _LAZY_PERSISTENT_EXPORTS[name]
+        value = getattr(importlib.import_module(module_name), attr)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def storage_from_string(
@@ -66,15 +94,28 @@ def storage_from_string(
 
 
 __all__ = [
+    "CompactionResult",
+    "DirectoryStorage",
+    "FileStorage",
+    "LocalStorage",
     "MemcachedStorage",
     "MemoryStorage",
     "MongoDBStorage",
     "MongoDBStorageBase",
     "MovingWindowSupport",
+    "PersistentMovingWindow",
+    "PersistentMovingWindowStorage",
+    "PersistentStorage",
+    "PersistentWindow",
+    "LocalMovingWindow",
+    "LocalQuota",
     "RedisClusterStorage",
     "RedisSentinelStorage",
     "RedisStorage",
+    "RuleSnapshot",
     "SlidingWindowCounterSupport",
     "Storage",
+    "WindowSnapshot",
+    "open_snapshot",
     "storage_from_string",
 ]
