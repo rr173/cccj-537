@@ -26,7 +26,17 @@ from typing import Any
 
 from ..strategies import MovingWindowRateLimiter
 from ..util import WindowStats
-from .file import CompactionResult, FileStorage, WindowSnapshot, open_snapshot  # noqa: F401
+from .file import (  # noqa: F401
+    CompactionResult,
+    FileStorage,
+    ReservationConflict,
+    ReservationError,
+    ReserveOutcome,
+    SettleOutcome,
+    WindowSnapshot,
+    open_snapshot,
+)
+from .reservation import QuotaRule, ReservationQuota  # noqa: F401
 
 __all__ = [
     "CompactionResult",
@@ -36,6 +46,13 @@ __all__ = [
     "PersistentStorage",
     "DirectoryStorage",
     "LocalStorage",
+    "QuotaRule",
+    "ReservationConflict",
+    "ReservationError",
+    "ReservationQuota",
+    "ReserveOutcome",
+    "RuleSnapshot",
+    "SettleOutcome",
     "WindowSnapshot",
     "open_snapshot",
 ]

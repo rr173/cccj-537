@@ -199,6 +199,42 @@ acceptance driver (16 accounts, 16000 allowed deductions, a kept-open
 snapshot, compaction and the 16 MiB directory bound) is
 ``scripts/acceptance_persistent_window.py`` in the source checkout.
 
+Two-level reservation and settlement
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+When one sampling batch must reserve quota on **two** moving windows at once
+(a station-wide line and a per-device line) while the real usage is only known
+after the batch finishes, use
+:class:`~limits.storage.reservation.ReservationQuota`. A reserve atomically
+holds the requested amount on both lines only when both have enough room;
+otherwise neither line changes and the rejection is itself persisted. A settle
+then reports the measured actual usage (zero up to the reserved amount),
+releases the unused part of both lines immediately and keeps the actual usage
+at the original reservation timestamp until each window's own expiry. An
+unsettled reservation releases both lines at its deadline and a later settle
+returns ``"expired"``. Every verdict is keyed by the caller's request id, so
+losing the response and retrying with the same id and parameters returns the
+original result, even after a crash, reopen, expiration and compaction;
+mismatched retries raise
+:class:`~limits.storage.file.ReservationConflict`::
+
+    from limits.storage import ReservationQuota, QuotaRule
+
+    quota = ReservationQuota("/var/lib/collector/quota")
+    station = QuotaRule("STATION", "site-1", limit=1000, window_seconds=60)
+    device = QuotaRule("DEVICE", "probe-7", limit=100, window_seconds=10)
+
+    verdict = quota.reserve("batch-001", station, device,
+                            amount=8, ttl_seconds=5)
+    if verdict.accepted:
+        outcome = quota.settle("batch-001", actual=3)  # releases 5 on both
+
+The two lines may carry different limits and window lengths and always use
+different billing keys. Reservations are committed to a separate,
+CRC-framed ``requests.log`` ledger in the same directory; a torn append is
+discarded on recovery so an update can never take effect on only one line, and
+compaction never removes the ledger, which keeps request-id retries
+idempotent. Ordinary deductions share the same quota as the reservations.
+
 Memcached Storage
 -----------------
 

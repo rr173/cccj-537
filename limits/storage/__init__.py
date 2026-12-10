@@ -13,13 +13,23 @@ from .._storage_scheme import SCHEMES
 from ..errors import ConfigurationError
 from ..typing import Any, TypeAlias, cast
 from .base import MovingWindowSupport, SlidingWindowCounterSupport, Storage
-from .file import CompactionResult, FileStorage, WindowSnapshot, open_snapshot
+from .file import (
+    CompactionResult,
+    FileStorage,
+    ReservationConflict,
+    ReservationError,
+    ReserveOutcome,
+    SettleOutcome,
+    WindowSnapshot,
+    open_snapshot,
+)
 from .memcached import MemcachedStorage
 from .memory import MemoryStorage
 from .mongodb import MongoDBStorage, MongoDBStorageBase
 from .redis import RedisStorage
 from .redis_cluster import RedisClusterStorage
 from .redis_sentinel import RedisSentinelStorage
+from .reservation import QuotaRule, ReservationQuota
 
 StorageTypes: TypeAlias = "Storage | limits.aio.storage.Storage"
 
@@ -109,10 +119,16 @@ __all__ = [
     "PersistentWindow",
     "LocalMovingWindow",
     "LocalQuota",
+    "QuotaRule",
     "RedisClusterStorage",
     "RedisSentinelStorage",
     "RedisStorage",
+    "ReservationConflict",
+    "ReservationError",
+    "ReservationQuota",
+    "ReserveOutcome",
     "RuleSnapshot",
+    "SettleOutcome",
     "SlidingWindowCounterSupport",
     "Storage",
     "WindowSnapshot",

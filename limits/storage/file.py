@@ -27,6 +27,18 @@ On-disk layout (all inside the caller supplied directory)::
     window.log    append-only framed event log; atomically replaced by compact
     window.log.tmp  temporary file used by atomic compaction rewrites
     state.json    durable fixed-window counters + largest window seen
+    requests.log  append-only framed reservation ledger (two-phase
+                  reserve/settle request records); never compacted away so
+                  retries after a crash still return the original verdict
+    requests.log.tmp  temporary file used by atomic ledger rewrites (reset)
+
+The reservation ledger uses the same length-prefixed, CRC32-protected framing
+as ``window.log`` (so a torn append is detected and discarded the same way),
+with two extra frame types carrying the full request parameters and verdict.
+Reservation holds and the settled actual usage are not copied into
+``window.log``: they live solely in the ledger and are merged into every
+window view at read time, which keeps a two-level reserve/settle a single
+atomic append that cannot take effect on only one quota line.
 
 Wire format of ``window.log`` (little endian)::
 
@@ -51,26 +63,53 @@ import threading
 import time
 import urllib.parse
 import zlib
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Iterator, Sequence
+from typing import Any, ClassVar
 
 from ..errors import ConfigurationError
 from ..util import WindowStats
 from .base import MovingWindowSupport, Storage
+
+
+class ReservationError(Exception):
+    """A settle/request operation is invalid for the request's known state.
+
+    Raised when settling a request id that was never accepted (including a
+    request whose reservation was rejected). The state of every quota line is
+    left unchanged.
+    """
+
+
+class ReservationConflict(ReservationError):
+    """A retried request id carries parameters that do not match the original.
+
+    Also raised when an already settled request is retried with a different
+    actual usage. The state of every quota line is left unchanged.
+    """
+
 
 __all__ = [
     "CompactionResult",
     "DirectoryStorage",
     "FileMovingWindowStorage",
     "FileStorage",
+    "LedgerFrame",
     "LocalMovingWindowStorage",
     "LocalStorage",
     "PersistentMovingWindowStorage",
     "PersistentStorage",
+    "ReservationConflict",
+    "ReservationError",
+    "ReservationRecord",
+    "ReserveOutcome",
+    "SettleOutcome",
     "WindowSnapshot",
+    "encode_ledger_frame",
     "open_snapshot",
+    "scan_ledger_frames",
 ]
 
 # ---------------------------------------------------------------------------
@@ -80,6 +119,10 @@ __all__ = [
 _MAGIC = b"LMW1"
 _VERSION = 1
 _TYPE_EVENT = 1
+_TYPE_RESERVE = 2
+_TYPE_SETTLE = 3
+_TYPE_RESERVE_REJECTED = 4
+_LEDGER_RESERVE_TYPES = (_TYPE_RESERVE, _TYPE_RESERVE_REJECTED)
 _HEADER = struct.Struct("<4sBBQdIH")
 _HEADER_SIZE = _HEADER.size  # 28 bytes, no padding with '<'
 _LEN_PREFIX = struct.Struct("<I")
@@ -88,11 +131,32 @@ _MIN_BODY = _HEADER_SIZE
 _MAX_KEY_BYTES = 65535
 _MAX_BODY = _HEADER_SIZE + _MAX_KEY_BYTES
 
+# Reservation ledger framing (same envelope as the window log). After the
+# common fixed section every ledger frame carries both billing keys and the
+# request id. The full reserve parameters are persisted (on reserve frames,
+# including rejected ones) so a retried request can be checked for conflicts
+# and the original verdict replayed after any crash.
+_LEDGER_HEADER = struct.Struct("<4sBBQdI")  # magic, version, type, seq, at, units
+# Fixed section: deadline, ttl, settle_flag, station_window, station_limit(u32),
+# device_window, device_limit(u32) -> packed as d d d d I d I (36 bytes).
+_LEDGER_FIXED = struct.Struct("<ddddIdI")
+_LEDGER_U16 = struct.Struct("<H")
+_LEDGER_HEADER_SIZE = _LEDGER_HEADER.size  # 26 bytes
+# Every ledger frame carries three length-prefixed strings (two keys + the
+# request id); each needs at least its u16 length prefix.
+_MIN_LEDGER_BODY = _LEDGER_HEADER_SIZE + _LEDGER_FIXED.size + 3 * _LEDGER_U16.size
+_MAX_LEDGER_BODY = _LEDGER_HEADER_SIZE + _LEDGER_FIXED.size + 3 * (2 + _MAX_KEY_BYTES)
+# settle_flag values persisted on settle frames.
+_SETTLE_APPLIED = 1
+_SETTLE_EXPIRED = 2
+
 LOG_NAME = "window.log"
 TMP_LOG_NAME = "window.log.tmp"
 LOCK_NAME = "lock"
 STATE_NAME = "state.json"
 STATE_TMP_NAME = "state.json.tmp"
+LEDGER_NAME = "requests.log"
+LEDGER_TMP_NAME = "requests.log.tmp"
 
 
 @dataclass(frozen=True)
@@ -108,6 +172,96 @@ class Frame:
     at: float
     units: int
     key: str
+
+
+@dataclass
+class ReservationRecord:
+    """In-memory state reconstructed from the reservation ledger.
+
+    ``accepted`` reservations start in ``PENDING`` and either become
+    ``SETTLED`` (with ``actual`` usage charged at ``at``) or are treated as
+    expired once ``now > deadline``. Rejected reserves are kept forever so a
+    retried request still receives the original verdict instead of being
+    re-evaluated against a changed window.
+    """
+
+    PENDING = "pending"
+    SETTLED = "settled"
+
+    request_id: str
+    amount: int
+    ttl: float
+    deadline: float
+    at: float
+    station_key: str
+    device_key: str
+    station_limit: int
+    station_window: float
+    device_limit: int
+    device_window: float
+    accepted: bool
+    state: str = PENDING
+    actual: int | None = None
+    settled_at: float | None = None
+    expired_outcome: bool | None = None
+    reject_reason: int = 0
+
+
+# Reject-reason codes persisted in the reserve frame's flag field.
+_REASON_ACCEPTED = 0
+_REASON_STATION = 1
+_REASON_DEVICE = 2
+_REASON_BOTH = 3
+_REASON_TEXT = {
+    _REASON_ACCEPTED: "accepted",
+    _REASON_STATION: "station_quota_insufficient",
+    _REASON_DEVICE: "device_quota_insufficient",
+    _REASON_BOTH: "quotas_insufficient",
+}
+
+
+@dataclass(frozen=True)
+class ReserveOutcome:
+    """Result of a reserve call (fresh or replayed from the ledger)."""
+
+    request_id: str
+    accepted: bool
+    at: float
+    deadline: float
+    amount: int
+    ttl: float
+    reason: str
+    replayed: bool
+
+    def __bool__(self) -> bool:
+        return self.accepted
+
+
+@dataclass(frozen=True)
+class SettleOutcome:
+    """Result of a settle call (fresh or replayed from the ledger).
+
+    ``status`` is ``"applied"`` when the reservation was still open and the
+    unused part was released at settle time, or ``"expired"`` when the
+    reservation had already reached its deadline (the whole hold had been
+    released automatically).
+    """
+
+    request_id: str
+    status: str
+    actual: int
+    reserved: int
+    released: int
+    at: float
+    replayed: bool
+
+    @property
+    def expired(self) -> bool:
+        return self.status == "expired"
+
+    @property
+    def applied(self) -> bool:
+        return self.status == "applied"
 
 
 @dataclass(frozen=True)
@@ -137,9 +291,18 @@ def encode_frame(seq: int, at: float, units: int, key: str) -> bytes:
         raise ValueError(f"rate limit key is too long ({len(key_bytes)} bytes)")
     if units < 1:
         raise ValueError("units must be a positive integer")
-    body = _HEADER.pack(
-        _MAGIC, _VERSION, _TYPE_EVENT, int(seq), float(at), int(units), len(key_bytes)
-    ) + key_bytes
+    body = (
+        _HEADER.pack(
+            _MAGIC,
+            _VERSION,
+            _TYPE_EVENT,
+            int(seq),
+            float(at),
+            int(units),
+            len(key_bytes),
+        )
+        + key_bytes
+    )
     prefix = _LEN_PREFIX.pack(len(body))
     crc = _CRC.pack(zlib.crc32(prefix + body) & 0xFFFFFFFF)
     return prefix + body + crc
@@ -174,7 +337,9 @@ def scan_frames(data: bytes) -> tuple[list[Frame], int]:
         if (zlib.crc32(data[pos : body_start + body_len]) & 0xFFFFFFFF) != stored_crc:
             break  # corrupted / torn payload
         try:
-            magic, version, ftype, seq, at, units, key_len = _HEADER.unpack_from(body, 0)
+            magic, version, ftype, seq, at, units, key_len = _HEADER.unpack_from(
+                body, 0
+            )
         except struct.error:
             break
         if (
@@ -191,6 +356,174 @@ def scan_frames(data: bytes) -> tuple[list[Frame], int]:
         except UnicodeDecodeError:
             break
         frames.append(Frame(seq=seq, at=at, units=units, key=key))
+        pos = frame_end
+        valid_end = pos
+
+    return frames, valid_end
+
+
+@dataclass(frozen=True)
+class LedgerFrame:
+    """One committed reservation-ledger record.
+
+    Frame types:
+
+    * ``_TYPE_RESERVE`` / ``_TYPE_RESERVE_REJECTED``: a reserve verdict. The
+      full request parameters (both billing keys, both rules, amount, ttl and
+      the computed deadline) are persisted, including rejected verdicts, so a
+      retried request after any crash returns the original answer and any
+      parameter mismatch can be reported as a conflict.
+    * ``_TYPE_SETTLE``: a settle verdict. ``units`` is the reported actual
+      usage (possibly zero); ``settle_flag`` is ``_SETTLE_APPLIED`` or
+      ``_SETTLE_EXPIRED``; ``deadline`` keeps the original reserve deadline.
+
+    ``request_id`` is empty on settle frames (the settle is keyed in replay by
+    its ledger position relative to the preceding reserve frames).
+    """
+
+    ftype: int
+    seq: int
+    at: float
+    units: int
+    deadline: float
+    ttl: float
+    settle_flag: int
+    station_window: float
+    station_limit: int
+    device_window: float
+    device_limit: int
+    station_key: str
+    device_key: str
+    request_id: str = ""
+
+
+def _envelope(body: bytes) -> bytes:
+    prefix = _LEN_PREFIX.pack(len(body))
+    crc = _CRC.pack(zlib.crc32(prefix + body) & 0xFFFFFFFF)
+    return prefix + body + crc
+
+
+def _pack_text(text: str) -> bytes:
+    raw = str(text).encode("utf-8")
+    if len(raw) > _MAX_KEY_BYTES:
+        raise ValueError(f"ledger text field is too long ({len(raw)} bytes)")
+    return _LEDGER_U16.pack(len(raw)) + raw
+
+
+def _read_ledger_text(body: bytes, offset: int, body_len: int) -> tuple[str, int]:
+    (text_len,) = _LEDGER_U16.unpack_from(body, offset)
+    start = offset + _LEDGER_U16.size
+    end = start + text_len
+    if end > body_len:
+        raise ValueError("truncated ledger text field")
+    return body[start:end].decode("utf-8"), end
+
+
+def encode_ledger_frame(frame: LedgerFrame) -> bytes:
+    """Encode one reservation-ledger frame with the shared CRC envelope."""
+    if frame.ftype not in (
+        _TYPE_RESERVE,
+        _TYPE_SETTLE,
+        _TYPE_RESERVE_REJECTED,
+    ):
+        raise ValueError(f"unknown ledger frame type: {frame.ftype}")
+    body = _LEDGER_HEADER.pack(
+        _MAGIC,
+        _VERSION,
+        int(frame.ftype),
+        int(frame.seq),
+        float(frame.at),
+        int(frame.units),
+    )
+    body += _LEDGER_FIXED.pack(
+        float(frame.deadline),
+        float(frame.ttl),
+        float(frame.settle_flag),
+        float(frame.station_window),
+        int(frame.station_limit),
+        float(frame.device_window),
+        int(frame.device_limit),
+    )
+    body += _pack_text(frame.station_key)
+    body += _pack_text(frame.device_key)
+    body += _pack_text(frame.request_id)
+    return _envelope(body)
+
+
+def scan_ledger_frames(data: bytes) -> tuple[list[LedgerFrame], int]:
+    """Parse a reservation-ledger prefix with the same stop-at-first-torn rule.
+
+    Returns ``(frames, valid_end)``; a truncated, malformed or checksum-bad
+    frame terminates the scan and its (partial) bytes are treated as an
+    uncommitted tail during recovery.
+    """
+
+    frames: list[LedgerFrame] = []
+    pos = 0
+    size = len(data)
+    valid_end = 0
+
+    while pos < size:
+        if size - pos < _LEN_PREFIX.size:
+            break
+        (body_len,) = _LEN_PREFIX.unpack_from(data, pos)
+        if body_len < _MIN_LEDGER_BODY or body_len > _MAX_LEDGER_BODY:
+            break
+        frame_end = pos + _LEN_PREFIX.size + body_len + _CRC.size
+        if frame_end > size:
+            break
+        body_start = pos + _LEN_PREFIX.size
+        body = data[body_start : body_start + body_len]
+        (stored_crc,) = _CRC.unpack_from(data, body_start + body_len)
+        if (zlib.crc32(data[pos : body_start + body_len]) & 0xFFFFFFFF) != stored_crc:
+            break
+        try:
+            magic, version, ftype, seq, at, units = _LEDGER_HEADER.unpack_from(body, 0)
+            (
+                deadline,
+                ttl,
+                settle_flag_f,
+                station_window,
+                station_limit,
+                device_window,
+                device_limit,
+            ) = _LEDGER_FIXED.unpack_from(body, _LEDGER_HEADER_SIZE)
+        except struct.error:
+            break
+        settle_flag = int(settle_flag_f)
+        if magic != _MAGIC or version != _VERSION:
+            break
+        if ftype not in (_TYPE_RESERVE, _TYPE_SETTLE, _TYPE_RESERVE_REJECTED):
+            break
+        if units < 0 or station_limit < 0 or device_limit < 0:
+            break
+        cursor = _LEDGER_HEADER_SIZE + _LEDGER_FIXED.size
+        try:
+            station_key, cursor = _read_ledger_text(body, cursor, body_len)
+            device_key, cursor = _read_ledger_text(body, cursor, body_len)
+            request_id, cursor = _read_ledger_text(body, cursor, body_len)
+        except (struct.error, ValueError, UnicodeDecodeError):
+            break
+        if cursor != body_len:
+            break
+        frames.append(
+            LedgerFrame(
+                ftype=ftype,
+                seq=seq,
+                at=at,
+                units=units,
+                deadline=deadline,
+                ttl=ttl,
+                settle_flag=settle_flag,
+                station_window=station_window,
+                station_limit=station_limit,
+                device_window=device_window,
+                device_limit=device_limit,
+                station_key=station_key,
+                device_key=device_key,
+                request_id=request_id,
+            )
+        )
         pos = frame_end
         valid_end = pos
 
@@ -258,7 +591,14 @@ def _resolve_directory(
 
     parsed = urllib.parse.urlparse(uri)
     scheme = parsed.scheme.lower()
-    if scheme not in ("file", "dir", "directory", "local", "persistent", "persistent-window"):
+    if scheme not in (
+        "file",
+        "dir",
+        "directory",
+        "local",
+        "persistent",
+        "persistent-window",
+    ):
         raise ConfigurationError(
             f"FileStorage cannot handle scheme {scheme!r}; expected file:// or a plain directory"
         )
@@ -276,7 +616,9 @@ def _resolve_directory(
 # ---------------------------------------------------------------------------
 
 
-def _newest_unit_timestamp(frames: Sequence[Frame] | Sequence[tuple[float, int]], index: int) -> float | None:
+def _newest_unit_timestamp(
+    frames: Sequence["Frame | tuple[float, int]"], index: int
+) -> float | None:
     """Timestamp of the unit at 0-based ``index`` in the newest-first expansion.
 
     Frames (or ``(at, units)`` tuples) are stored oldest-first; every unit in
@@ -286,7 +628,10 @@ def _newest_unit_timestamp(frames: Sequence[Frame] | Sequence[tuple[float, int]]
 
     wanted = index + 1  # the (index+1)-th newest unit
     for item in reversed(frames):
-        at, units = item.at, item.units if isinstance(item, Frame) else (item[0], item[1])
+        if isinstance(item, Frame):
+            at, units = item.at, item.units
+        else:
+            at, units = item[0], item[1]
         if wanted <= units:
             return at
         wanted -= units
@@ -294,7 +639,7 @@ def _newest_unit_timestamp(frames: Sequence[Frame] | Sequence[tuple[float, int]]
 
 
 def can_acquire(
-    frames: Sequence[Frame] | Sequence[tuple[float, int]],
+    frames: Sequence["Frame | tuple[float, int]"],
     limit: int,
     expiry: float,
     amount: int,
@@ -311,7 +656,7 @@ def can_acquire(
 
 
 def window_view(
-    frames: Sequence[Frame] | Sequence[tuple[float, int]], now: float, expiry: float
+    frames: Sequence["Frame | tuple[float, int]"], now: float, expiry: float
 ) -> tuple[float, int]:
     """Return ``(oldest_live_timestamp, live_unit_count)`` at ``now``.
 
@@ -409,7 +754,7 @@ class WindowSnapshot:
         if callable(callback):
             callback()
 
-    def __enter__(self) -> "WindowSnapshot":
+    def __enter__(self) -> WindowSnapshot:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -442,13 +787,23 @@ class WindowSnapshot:
             rl_item = key
             account = limit if isinstance(limit, str) else expiry
             if account is None:
-                raise TypeError("when passing a RateLimitItem, pass the account key too")
-            return rl_item.key_for(account), int(rl_item.amount), float(rl_item.get_expiry())
+                raise TypeError(
+                    "when passing a RateLimitItem, pass the account key too"
+                )
+            return (
+                rl_item.key_for(account),
+                int(rl_item.amount),
+                float(rl_item.get_expiry()),
+            )
 
         if item is not None:
             return item.key_for(key), int(item.amount), float(item.get_expiry())
 
-        if limit is not None and hasattr(limit, "amount") and hasattr(limit, "get_expiry"):
+        if (
+            limit is not None
+            and hasattr(limit, "amount")
+            and hasattr(limit, "get_expiry")
+        ):
             rl_item = limit
             return str(key), int(rl_item.amount), float(rl_item.get_expiry())
 
@@ -468,12 +823,19 @@ class WindowSnapshot:
         """Same return shape as ``Storage.get_moving_window`` at pinned time."""
         self._require_open()
         if limit is None and expiry is None:
-            raise TypeError("get_moving_window(key, limit, expiry) requires limit and expiry")
+            raise TypeError(
+                "get_moving_window(key, limit, expiry) requires limit and expiry"
+            )
         _, lim, exp = self._resolve_rule(key, limit, expiry, None, None)  # type: ignore[arg-type]
         return window_view(self._events.get(str(key), ()), self._pinned_at, exp)
 
     def window_stats(
-        self, key: Any, limit: Any = None, expiry: Any = None, *, window: Any = None,
+        self,
+        key: Any,
+        limit: Any = None,
+        expiry: Any = None,
+        *,
+        window: Any = None,
         item: Any = None,
     ) -> tuple[float, int]:
         """Return ``(reset_time, remaining)`` evaluated at the pinned instant."""
@@ -491,8 +853,13 @@ class WindowSnapshot:
         return WindowStats(start + expiry, int(item.amount) - count)
 
     def remaining(
-        self, key: Any = None, limit: Any = None, expiry: Any = None,
-        *, window: Any = None, item: Any = None,
+        self,
+        key: Any = None,
+        limit: Any = None,
+        expiry: Any = None,
+        *,
+        window: Any = None,
+        item: Any = None,
     ) -> int:
         """Remaining units at the snapshot's fixed time.
 
@@ -506,8 +873,13 @@ class WindowSnapshot:
         return max(0, lim - count)
 
     def used(
-        self, key: Any = None, limit: Any = None, expiry: Any = None,
-        *, window: Any = None, item: Any = None,
+        self,
+        key: Any = None,
+        limit: Any = None,
+        expiry: Any = None,
+        *,
+        window: Any = None,
+        item: Any = None,
     ) -> int:
         """Units currently inside the window at the snapshot's fixed time."""
         self._require_open()
@@ -607,6 +979,8 @@ class FileStorage(Storage, MovingWindowSupport):
         self._state_path = os.path.join(self.directory, STATE_NAME)
         self._state_tmp_path = os.path.join(self.directory, STATE_TMP_NAME)
         self._lock_path = os.path.join(self.directory, LOCK_NAME)
+        self._ledger_path = os.path.join(self.directory, LEDGER_NAME)
+        self._ledger_tmp_path = os.path.join(self.directory, LEDGER_TMP_NAME)
 
         self._fsync_enabled = fsync
         self._auto_compact_bytes = max(0, int(auto_compact_bytes or 0))
@@ -618,13 +992,21 @@ class FileStorage(Storage, MovingWindowSupport):
 
         self._events: dict[str, list[Frame]] = {}
         self._counters: dict[str, list[float]] = {}
+        self._reservations: dict[str, ReservationRecord] = {}
         self._max_window = 0.0
         self._seq = 0
+        self._ledger_seq = 0
         self._log_ino: int | None = None
         self._scan_end = 0
+        self._ledger_ino: int | None = None
+        self._ledger_scan_end = 0
         self._closed = False
 
-        super().__init__(uri if isinstance(uri, str) else None, wrap_exceptions=wrap_exceptions, **options)
+        super().__init__(
+            uri if isinstance(uri, str) else None,
+            wrap_exceptions=wrap_exceptions,
+            **options,
+        )
 
         self._initial_recovery()
 
@@ -668,7 +1050,7 @@ class FileStorage(Storage, MovingWindowSupport):
             except OSError:
                 pass
 
-    def __enter__(self) -> "FileStorage":
+    def __enter__(self) -> FileStorage:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -687,6 +1069,7 @@ class FileStorage(Storage, MovingWindowSupport):
             fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
             try:
                 self._sync_disk_locked()
+                self._sync_ledger_locked()
                 yield
             finally:
                 try:
@@ -712,20 +1095,19 @@ class FileStorage(Storage, MovingWindowSupport):
             os.close(fd)
 
     def _remove_stale_tmp_locked(self) -> None:
-        for tmp in (self._tmp_log_path, self._state_tmp_path):
+        for tmp in (self._tmp_log_path, self._state_tmp_path, self._ledger_tmp_path):
             try:
                 os.unlink(tmp)
             except FileNotFoundError:
                 pass
             except OSError:
-                # A stale temp is harmless; compaction uses O_TRUNC/replace.
+                # A stale temp is harmless; rewrites use O_TRUNC/replace.
                 pass
 
     def _apply_frames(self, frames: Sequence[Frame]) -> None:
         for frame in frames:
             self._events.setdefault(frame.key, []).append(frame)
-            if frame.seq > self._seq:
-                self._seq = frame.seq
+            self._seq = max(self._seq, frame.seq)
 
     def _load_state_locked(self) -> None:
         try:
@@ -755,7 +1137,9 @@ class FileStorage(Storage, MovingWindowSupport):
             "max_window": self._max_window,
             "counters": {k: list(v) for k, v in self._counters.items()},
         }
-        data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
         fd = os.open(self._state_tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         try:
             _write_all(fd, data)
@@ -786,6 +1170,20 @@ class FileStorage(Storage, MovingWindowSupport):
                 except FileNotFoundError:
                     self._log_ino = None
                     self._scan_end = 0
+
+                ledger_data = self._read_bytes_locked(self._ledger_path)
+                ledger_frames, ledger_valid = scan_ledger_frames(ledger_data)
+                if ledger_valid < len(ledger_data):
+                    self._truncate_ledger_tail_locked(ledger_valid)
+                self._replay_ledger_locked(ledger_frames)
+                try:
+                    lst = os.stat(self._ledger_path)
+                    self._ledger_ino = lst.st_ino
+                    self._ledger_scan_end = lst.st_size
+                except FileNotFoundError:
+                    self._ledger_ino = None
+                    self._ledger_scan_end = 0
+
                 self._load_state_locked()
             finally:
                 fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
@@ -803,7 +1201,11 @@ class FileStorage(Storage, MovingWindowSupport):
             self._scan_end = 0
             return
 
-        if self._log_ino is None or st.st_ino != self._log_ino or st.st_size < self._scan_end:
+        if (
+            self._log_ino is None
+            or st.st_ino != self._log_ino
+            or st.st_size < self._scan_end
+        ):
             # File was atomically replaced (compaction/clear/reset) or
             # truncated externally: rebuild the authoritative index.
             data = self._read_log_bytes()
@@ -842,6 +1244,209 @@ class FileStorage(Storage, MovingWindowSupport):
         self._log_ino = st.st_ino
         self._scan_end = st.st_size
 
+    # -- reservation ledger --------------------------------------------------
+
+    def _read_bytes_locked(self, path: str) -> bytes:
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return b""
+
+    def _truncate_ledger_tail_locked(self, valid_end: int) -> None:
+        fd = os.open(self._ledger_path, os.O_RDWR)
+        try:
+            os.ftruncate(fd, valid_end)
+            if self._fsync_enabled:
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _append_ledger_locked(self, frame_bytes: bytes) -> None:
+        """Durably append one reservation-ledger frame (the commit point)."""
+        fd = os.open(self._ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            _write_all(fd, frame_bytes)
+            if self._fsync_enabled:
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        st = os.stat(self._ledger_path)
+        self._ledger_ino = st.st_ino
+        self._ledger_scan_end = st.st_size
+
+    def _rewrite_ledger_locked(self, frames: Sequence[LedgerFrame]) -> None:
+        payload = b"".join(encode_ledger_frame(frame) for frame in frames)
+        fd = os.open(
+            self._ledger_tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644
+        )
+        try:
+            if payload:
+                _write_all(fd, payload)
+            if self._fsync_enabled:
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(self._ledger_tmp_path, self._ledger_path)
+        if self._fsync_enabled:
+            _fsync_directory(self.directory)
+        st = os.stat(self._ledger_path)
+        self._ledger_ino = st.st_ino
+        self._ledger_scan_end = st.st_size
+
+    def _replay_ledger_locked(self, frames: Sequence[LedgerFrame]) -> None:
+        """Rebuild reservation state from committed ledger frames."""
+        self._reservations.clear()
+        self._ledger_seq = 0
+        for frame in frames:
+            self._ledger_seq = max(self._ledger_seq, frame.seq)
+            if frame.ftype in _LEDGER_RESERVE_TYPES:
+                self._reservations[frame.request_id] = ReservationRecord(
+                    request_id=frame.request_id,
+                    amount=frame.units,
+                    ttl=frame.ttl,
+                    deadline=frame.deadline,
+                    at=frame.at,
+                    station_key=frame.station_key,
+                    device_key=frame.device_key,
+                    station_limit=frame.station_limit,
+                    station_window=frame.station_window,
+                    device_limit=frame.device_limit,
+                    device_window=frame.device_window,
+                    accepted=(frame.ftype == _TYPE_RESERVE),
+                    reject_reason=frame.settle_flag,
+                )
+            elif frame.ftype == _TYPE_SETTLE:
+                record = self._reservations.get(frame.request_id)
+                if record is None or not record.accepted:
+                    continue  # defensive: an orphan settle frame cannot charge
+                record.state = ReservationRecord.SETTLED
+                record.actual = frame.units
+                record.settled_at = frame.at
+                record.expired_outcome = frame.settle_flag == _SETTLE_EXPIRED
+
+    def _sync_ledger_locked(self) -> None:
+        """Catch up with ledger frames appended/replaced by other processes."""
+        try:
+            st = os.stat(self._ledger_path)
+        except FileNotFoundError:
+            if self._ledger_ino is not None or self._reservations:
+                self._reservations.clear()
+                self._ledger_seq = 0
+            self._ledger_ino = None
+            self._ledger_scan_end = 0
+            return
+
+        if (
+            self._ledger_ino is None
+            or st.st_ino != self._ledger_ino
+            or st.st_size < self._ledger_scan_end
+        ):
+            data = self._read_bytes_locked(self._ledger_path)
+            frames, valid_end = scan_ledger_frames(data)
+            if valid_end < len(data):
+                self._truncate_ledger_tail_locked(valid_end)
+                st = os.stat(self._ledger_path)
+            self._replay_ledger_locked(frames)
+            self._ledger_ino = st.st_ino
+            self._ledger_scan_end = valid_end
+            return
+
+        if st.st_size > self._ledger_scan_end:
+            with open(self._ledger_path, "rb") as fh:
+                fh.seek(self._ledger_scan_end)
+                chunk = fh.read()
+            frames, consumed = scan_ledger_frames(chunk)
+            # Replaying the whole (small) delta on top of current state.
+            self._replay_ledger_frames_delta_locked(frames)
+            new_end = self._ledger_scan_end + consumed
+            if new_end < st.st_size:
+                self._truncate_ledger_tail_locked(new_end)
+            self._ledger_scan_end = new_end
+
+    def _replay_ledger_frames_delta_locked(self, frames: Sequence[LedgerFrame]) -> None:
+        for frame in frames:
+            self._ledger_seq = max(self._ledger_seq, frame.seq)
+            if frame.ftype in _LEDGER_RESERVE_TYPES:
+                self._reservations[frame.request_id] = ReservationRecord(
+                    request_id=frame.request_id,
+                    amount=frame.units,
+                    ttl=frame.ttl,
+                    deadline=frame.deadline,
+                    at=frame.at,
+                    station_key=frame.station_key,
+                    device_key=frame.device_key,
+                    station_limit=frame.station_limit,
+                    station_window=frame.station_window,
+                    device_limit=frame.device_limit,
+                    device_window=frame.device_window,
+                    accepted=(frame.ftype == _TYPE_RESERVE),
+                    reject_reason=frame.settle_flag,
+                )
+            elif frame.ftype == _TYPE_SETTLE:
+                record = self._reservations.get(frame.request_id)
+                if record is None or not record.accepted:
+                    continue
+                record.state = ReservationRecord.SETTLED
+                record.actual = frame.units
+                record.settled_at = frame.at
+                record.expired_outcome = frame.settle_flag == _SETTLE_EXPIRED
+
+    def _reservation_contributions_locked(
+        self, now: float
+    ) -> dict[str, list[tuple[float, int]]]:
+        """Reservation-derived window events visible at ``now``.
+
+        Pending holds contribute their full reserved amount until their
+        deadline; settled reservations contribute the actual usage at the
+        original reservation timestamp; expired pending holds contribute
+        nothing (the space was released at the deadline).
+        """
+        contributions: dict[str, list[tuple[float, int]]] = {}
+        for record in self._reservations.values():
+            if not record.accepted:
+                continue
+            if record.state == ReservationRecord.SETTLED:
+                # An expired settlement released the whole hold: nothing
+                # remains on either quota line.
+                if record.expired_outcome:
+                    continue
+                units = int(record.actual or 0)
+                if units <= 0:
+                    continue
+            else:
+                if now > record.deadline:
+                    continue  # lazy release of an unsettled, expired hold
+                units = record.amount
+            for key in (record.station_key, record.device_key):
+                contributions.setdefault(key, []).append((record.at, units))
+        return contributions
+
+    def _effective_key_events_locked(
+        self, key: str, now: float
+    ) -> list[tuple[float, int]]:
+        """Regular deductions plus reservation holds/usage for one key."""
+        events: list[tuple[float, int]] = [
+            (frame.at, frame.units) for frame in self._events.get(key, ())
+        ]
+        for at, units in self._reservation_contributions_locked(now).get(key, ()):
+            events.append((at, units))
+        events.sort()
+        return events
+
+    def _effective_events_snapshot_locked(
+        self, now: float
+    ) -> dict[str, list[tuple[float, int]]]:
+        events = {
+            key: [(frame.at, frame.units) for frame in frames]
+            for key, frames in self._events.items()
+        }
+        for key, items in self._reservation_contributions_locked(now).items():
+            events.setdefault(key, []).extend(items)
+        for items in events.values():
+            items.sort()
+        return events
+
     def _note_window_locked(self, expiry: Any) -> None:
         try:
             window = float(expiry)
@@ -857,7 +1462,7 @@ class FileStorage(Storage, MovingWindowSupport):
     # -- MovingWindowSupport -------------------------------------------------
 
     def acquire_entry(
-        self, key: str, limit: int, expiry: int, amount: int = 1
+        self, key: str, limit: int, expiry: float, amount: int = 1
     ) -> bool:
         """Atomically check the moving window and persist one accepted batch.
 
@@ -876,52 +1481,53 @@ class FileStorage(Storage, MovingWindowSupport):
 
         with self._txn():
             self._note_window_locked(expiry_f)
-            frames = self._events.setdefault(str(key), [])
             now = self._now()
-            if not can_acquire(frames, limit_i, expiry_f, amount_i, now):
+            # Reservation holds/usage share the same quota line.
+            effective = self._effective_key_events_locked(str(key), now)
+            if not can_acquire(effective, limit_i, expiry_f, amount_i, now):
                 return False
 
             self._seq += 1
             frame = Frame(seq=self._seq, at=now, units=amount_i, key=str(key))
-            self._append_frame_locked(encode_frame(frame.seq, frame.at, frame.units, frame.key))
-            frames.append(frame)
+            self._append_frame_locked(
+                encode_frame(frame.seq, frame.at, frame.units, frame.key)
+            )
+            self._events.setdefault(str(key), []).append(frame)
 
             if self._auto_compact_bytes or self._auto_compact_frames:
                 size = self._scan_end
                 count = self._total_frames_locked()
-                if (
-                    (self._auto_compact_bytes and size >= self._auto_compact_bytes)
-                    or (self._auto_compact_frames and count > self._auto_compact_frames)
+                if (self._auto_compact_bytes and size >= self._auto_compact_bytes) or (
+                    self._auto_compact_frames and count > self._auto_compact_frames
                 ):
                     if self._max_window > 0:
                         self._compact_locked()
             return True
 
     def get_moving_window(
-        self, key: str, limit: int, expiry: int
+        self, key: str, limit: int, expiry: float
     ) -> tuple[float, int]:
         """Return ``(oldest live timestamp, live count)`` using current time."""
         with self._txn():
             self._note_window_locked(float(expiry))
-            frames = self._events.get(str(key), ())
-            return window_view(frames, self._now(), float(expiry))
+            now = self._now()
+            effective = self._effective_key_events_locked(str(key), now)
+            return window_view(effective, now, float(expiry))
 
     # -- snapshots -----------------------------------------------------------
 
     def snapshot(self, *, now: float | None = None) -> WindowSnapshot:
         """Open an immutable read-only snapshot pinned to now.
 
-        The snapshot copies the committed state and captures the current clock
-        while holding the write lock, so its state and time are one
-        linearization point.
+        The snapshot copies the committed state (regular deductions plus the
+        reservation holds and settled usage visible at the opening instant) and
+        captures the current clock while holding the write lock, so its state
+        and time are one linearization point.
         """
 
         with self._txn():
             pinned = self._now() if now is None else float(now)
-            events = {
-                key: [(frame.at, frame.units) for frame in frames]
-                for key, frames in self._events.items()
-            }
+            events = self._effective_events_snapshot_locked(pinned)
             return WindowSnapshot(pinned, events, source_directory=self.directory)
 
     #: Common aliases for opening a snapshot.
@@ -961,7 +1567,7 @@ class FileStorage(Storage, MovingWindowSupport):
         self,
         *,
         now: float | None = None,
-        retention_seconds: float | int | None = None,
+        retention_seconds: float | None = None,
     ) -> CompactionResult:
         """Reclaim space by atomically rewriting the log without expired frames.
 
@@ -979,7 +1585,7 @@ class FileStorage(Storage, MovingWindowSupport):
         self,
         *,
         now: float | None = None,
-        retention_seconds: float | int | None = None,
+        retention_seconds: float | None = None,
     ) -> CompactionResult:
         current = self._now() if now is None else float(now)
         retention = (
@@ -1024,10 +1630,265 @@ class FileStorage(Storage, MovingWindowSupport):
     gc = compact
 
     def prune_expired(
-        self, *, now: float | None = None, window: float | int | None = None
+        self, *, now: float | None = None, window: float | None = None
     ) -> CompactionResult:
         """Drop frames older than ``window`` (or the tracked max window)."""
         return self.compact(now=now, retention_seconds=window)
+
+    # -- two-level reservation / settlement ---------------------------------
+
+    def _record_to_outcome_locked(
+        self, record: ReservationRecord, replayed: bool
+    ) -> ReserveOutcome:
+        if record.accepted:
+            reason = _REASON_TEXT[_REASON_ACCEPTED]
+        else:
+            reason = _REASON_TEXT.get(record.reject_reason, "quota_insufficient")
+        return ReserveOutcome(
+            request_id=record.request_id,
+            accepted=record.accepted,
+            at=record.at,
+            deadline=record.deadline,
+            amount=record.amount,
+            ttl=record.ttl,
+            reason=reason,
+            replayed=replayed,
+        )
+
+    def reserve(
+        self,
+        request_id: str,
+        station_key: str,
+        station_limit: int,
+        station_window: float,
+        device_key: str,
+        device_limit: int,
+        device_window: float,
+        amount: int,
+        ttl: float,
+    ) -> ReserveOutcome:
+        """Reserve ``amount`` units on both quota lines, or leave both intact.
+
+        Both moving windows are checked in one critical section. The full
+        verdict (including a rejection) is durably recorded under
+        ``request_id`` so retrying the exact same request after any crash or
+        timeout returns the original outcome without touching the quotas
+        again. A mismatched retry raises :class:`ReservationConflict` without
+        changing any state.
+        """
+
+        request_id = str(request_id)
+        station_key, device_key = str(station_key), str(device_key)
+        station_limit_i, device_limit_i = int(station_limit), int(device_limit)
+        station_window_f, device_window_f = float(station_window), float(device_window)
+        amount_i = int(amount)
+        ttl_f = float(ttl)
+        if amount_i <= 0:
+            raise ValueError("reservation amount must be a positive integer")
+        if not (ttl_f > 0):
+            raise ValueError("reservation ttl must be positive")
+        if ttl_f > station_window_f or ttl_f > device_window_f:
+            raise ValueError(
+                "reservation ttl must not exceed either moving-window length"
+            )
+        if station_limit_i <= 0 or device_limit_i <= 0:
+            raise ValueError("moving-window limits must be positive")
+
+        with self._txn():
+            now = self._now()
+            self._note_window_locked(station_window_f)
+            self._note_window_locked(device_window_f)
+
+            existing = self._reservations.get(request_id)
+            if existing is not None:
+                self._check_reserve_conflict_locked(
+                    existing,
+                    station_key,
+                    station_limit_i,
+                    station_window_f,
+                    device_key,
+                    device_limit_i,
+                    device_window_f,
+                    amount_i,
+                    ttl_f,
+                )
+                return self._record_to_outcome_locked(existing, replayed=True)
+
+            deadline = now + ttl_f
+            station_events = self._effective_key_events_locked(station_key, now)
+            device_events = self._effective_key_events_locked(device_key, now)
+            station_ok = can_acquire(
+                station_events, station_limit_i, station_window_f, amount_i, now
+            )
+            device_ok = can_acquire(
+                device_events, device_limit_i, device_window_f, amount_i, now
+            )
+            accepted = station_ok and device_ok
+            if accepted:
+                ftype, reason = _TYPE_RESERVE, _REASON_ACCEPTED
+            else:
+                ftype = _TYPE_RESERVE_REJECTED
+                if not station_ok and not device_ok:
+                    reason = _REASON_BOTH
+                elif not station_ok:
+                    reason = _REASON_STATION
+                else:
+                    reason = _REASON_DEVICE
+
+            self._ledger_seq += 1
+            ledger_frame = LedgerFrame(
+                ftype=ftype,
+                seq=self._ledger_seq,
+                at=now,
+                units=amount_i,
+                deadline=deadline,
+                ttl=ttl_f,
+                settle_flag=reason,
+                station_window=station_window_f,
+                station_limit=station_limit_i,
+                device_window=device_window_f,
+                device_limit=device_limit_i,
+                station_key=station_key,
+                device_key=device_key,
+                request_id=request_id,
+            )
+            # One atomic, CRC-protected append is the single commit point for
+            # both quota lines: a torn tail can never take effect on one only.
+            self._append_ledger_locked(encode_ledger_frame(ledger_frame))
+            record = ReservationRecord(
+                request_id=request_id,
+                amount=amount_i,
+                ttl=ttl_f,
+                deadline=deadline,
+                at=now,
+                station_key=station_key,
+                device_key=device_key,
+                station_limit=station_limit_i,
+                station_window=station_window_f,
+                device_limit=device_limit_i,
+                device_window=device_window_f,
+                accepted=accepted,
+                reject_reason=reason,
+            )
+            self._reservations[request_id] = record
+            return self._record_to_outcome_locked(record, replayed=False)
+
+    @staticmethod
+    def _check_reserve_conflict_locked(
+        existing: ReservationRecord,
+        station_key: str,
+        station_limit: int,
+        station_window: float,
+        device_key: str,
+        device_limit: int,
+        device_window: float,
+        amount: int,
+        ttl: float,
+    ) -> None:
+        mismatch = (
+            existing.station_key != station_key
+            or existing.device_key != device_key
+            or existing.station_limit != station_limit
+            or existing.device_limit != device_limit
+            or existing.amount != amount
+            or existing.ttl != ttl
+            or existing.station_window != station_window
+            or existing.device_window != device_window
+        )
+        if mismatch:
+            raise ReservationConflict(
+                f"request {existing.request_id!r} was already submitted with "
+                "different reservation parameters; quotas are unchanged"
+            )
+
+    def settle(self, request_id: str, actual: int) -> SettleOutcome:
+        """Settle an accepted reservation with the measured actual usage.
+
+        ``actual`` may be zero and must not exceed the reserved amount. The
+        unused part of both quota lines is released immediately; the actual
+        usage keeps occupying each window at the original reservation
+        timestamp and leaves at that window's original expiry. Settling after
+        the reservation deadline returns an ``"expired"`` verdict (the whole
+        hold had already been released). Verdicts are durable and idempotent:
+        replaying the same settle returns the stored result.
+        """
+
+        request_id = str(request_id)
+        actual_i = int(actual)
+        if actual_i < 0:
+            raise ValueError("actual usage must be a non-negative integer")
+
+        with self._txn():
+            now = self._now()
+            record = self._reservations.get(request_id)
+            if record is None:
+                raise ReservationError(
+                    f"request {request_id!r} was never accepted and cannot be settled"
+                )
+            if not record.accepted:
+                raise ReservationError(
+                    f"request {request_id!r} was rejected at reservation time "
+                    "and cannot be settled"
+                )
+            if record.state == ReservationRecord.SETTLED:
+                # An already settled request: identical actual replays the
+                # stored verdict; a different actual is an explicit conflict.
+                if actual_i != int(record.actual or 0):
+                    raise ReservationConflict(
+                        f"request {request_id!r} was already settled with actual="
+                        f"{int(record.actual or 0)}; re-reporting actual={actual_i} "
+                        "is a conflict and quotas remain unchanged"
+                    )
+                status = "expired" if record.expired_outcome else "applied"
+                return SettleOutcome(
+                    request_id=request_id,
+                    status=status,
+                    actual=int(record.actual or 0),
+                    reserved=record.amount,
+                    released=0,
+                    at=float(record.settled_at or now),
+                    replayed=True,
+                )
+            if actual_i > record.amount:
+                raise ReservationConflict(
+                    f"actual usage {actual_i} exceeds reserved amount "
+                    f"{record.amount} for request {request_id!r}; quotas unchanged"
+                )
+
+            expired = now > record.deadline
+            flag = _SETTLE_EXPIRED if expired else _SETTLE_APPLIED
+            released = 0 if expired else record.amount - actual_i
+            self._ledger_seq += 1
+            ledger_frame = LedgerFrame(
+                ftype=_TYPE_SETTLE,
+                seq=self._ledger_seq,
+                at=now,
+                units=actual_i,
+                deadline=record.deadline,
+                ttl=record.ttl,
+                settle_flag=flag,
+                station_window=record.station_window,
+                station_limit=record.station_limit,
+                device_window=record.device_window,
+                device_limit=record.device_limit,
+                station_key=record.station_key,
+                device_key=record.device_key,
+                request_id=request_id,
+            )
+            self._append_ledger_locked(encode_ledger_frame(ledger_frame))
+            record.state = ReservationRecord.SETTLED
+            record.actual = actual_i
+            record.settled_at = now
+            record.expired_outcome = expired
+            return SettleOutcome(
+                request_id=request_id,
+                status="expired" if expired else "applied",
+                actual=actual_i,
+                reserved=record.amount,
+                released=released,
+                at=now,
+                replayed=False,
+            )
 
     # -- Storage ABC: fixed-window counters / maintenance ---------------------
 
@@ -1066,6 +1927,58 @@ class FileStorage(Storage, MovingWindowSupport):
                 return self._now()
             return float(current[1])
 
+    def _dump_ledger_frames_locked(self) -> list[LedgerFrame]:
+        """Re-encode the in-memory reservation state into ledger frames."""
+        frames: list[LedgerFrame] = []
+        for request_id, record in self._reservations.items():
+            frames.append(
+                LedgerFrame(
+                    ftype=(
+                        _TYPE_RESERVE if record.accepted else _TYPE_RESERVE_REJECTED
+                    ),
+                    seq=0,  # filled in below, preserving the original ordering
+                    at=record.at,
+                    units=record.amount,
+                    deadline=record.deadline,
+                    ttl=record.ttl,
+                    settle_flag=record.reject_reason,
+                    station_window=record.station_window,
+                    station_limit=record.station_limit,
+                    device_window=record.device_window,
+                    device_limit=record.device_limit,
+                    station_key=record.station_key,
+                    device_key=record.device_key,
+                    request_id=request_id,
+                )
+            )
+            if record.state == ReservationRecord.SETTLED:
+                frames.append(
+                    LedgerFrame(
+                        ftype=_TYPE_SETTLE,
+                        seq=0,
+                        at=float(record.settled_at or record.deadline),
+                        units=int(record.actual or 0),
+                        deadline=record.deadline,
+                        ttl=record.ttl,
+                        settle_flag=(
+                            _SETTLE_EXPIRED
+                            if record.expired_outcome
+                            else _SETTLE_APPLIED
+                        ),
+                        station_window=record.station_window,
+                        station_limit=record.station_limit,
+                        device_window=record.device_window,
+                        device_limit=record.device_limit,
+                        station_key=record.station_key,
+                        device_key=record.device_key,
+                        request_id=request_id,
+                    )
+                )
+        frames.sort(key=lambda frame: (frame.at, frame.ftype))
+        for index, frame in enumerate(frames, start=1):
+            object.__setattr__(frame, "seq", index)
+        return frames
+
     def reset(self) -> int | None:
         with self._txn():
             num_items = max(len(self._counters), len(self._events))
@@ -1074,14 +1987,31 @@ class FileStorage(Storage, MovingWindowSupport):
             self._seq = 0
             self._max_window = 0.0
             self._rewrite_log_locked({})
+            # Resetting the directory also removes the request ledger so the
+            # request ids can be reused on a fresh directory.
+            self._reservations.clear()
+            self._ledger_seq = 0
+            self._rewrite_ledger_locked([])
             self._write_state_locked()
             return num_items
 
     def clear(self, key: str) -> None:
         with self._txn():
-            self._events.pop(str(key), None)
-            self._counters.pop(str(key), None)
+            target = str(key)
+            self._events.pop(target, None)
+            self._counters.pop(target, None)
             self._rewrite_log_locked(self._events)
+            # A reservation occupying the cleared billing line is removed as
+            # well, keeping the ledger replayable without the dropped quota.
+            for request_id in [
+                rid
+                for rid, record in self._reservations.items()
+                if record.station_key == target or record.device_key == target
+            ]:
+                self._reservations.pop(request_id, None)
+            ledger_frames = self._dump_ledger_frames_locked()
+            self._ledger_seq = len(ledger_frames)
+            self._rewrite_ledger_locked(ledger_frames)
             self._write_state_locked()
 
 

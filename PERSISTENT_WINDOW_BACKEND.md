@@ -78,6 +78,8 @@ quota.close()
 | `window.log` | 追加式帧日志；压缩时原子替换 |
 | `window.log.tmp` | 压缩重写临时文件（崩溃残留会在打开时清理） |
 | `state.json` | 固定窗口计数器与“见过的最大窗口”（原子替换） |
+| `requests.log` | 追加式预留/结算请求台账（见第 6 节）；不参与压缩，长期保留 |
+| `requests.log.tmp` | 台账重写临时文件（`reset`/`clear`，崩溃残留会在打开时清理） |
 
 帧格式（小端）：`[u32 body_len][BODY][u32 CRC32(prefix+BODY)]`，
 `BODY = b"LMW1" | u8 version | u8 type | u64 seq | f64 原始时间戳 |
@@ -126,10 +128,96 @@ CRC 错误的首帧即停止；该尾部被视为最后一笔未完整提交的�
 提交路径在日志超过默认 4 MiB 或 20000 帧时也会按最大窗口自动压缩
 （可用 `auto_compact_bytes=0` / `auto_compact_frames=0` 关闭）。
 
-## 6. 验收结果（本容器实测）
+## 6. 两级预留与结算（站点 + 设备）
+
+采集站一次采样要同时占用“全站”和“单台设备”两条移动窗口额度，而实际用量
+要等采样结束才知道。直接按上限分两次扣款无法在设备额度不足时回滚全站额度，
+采样结束后也无法只归还未用部分。为此后端在同一把锁、同一业务目录内提供
+**预留（reserve）/ 结算（settle）** 两段式接口
+（[`limits/storage/reservation.py`](limits/storage/reservation.py) 门面 +
+[`limits/storage/file.py`](limits/storage/file.py) 持久实现）。
+
+### 6.1 用法
+
+```python
+from limits.storage import ReservationQuota, QuotaRule
+
+quota = ReservationQuota("/var/lib/collector/quota")
+station = QuotaRule("STATION", "site-1", limit=1000, window_seconds=60)
+device = QuotaRule("DEVICE", "probe-7", limit=100, window_seconds=10)
+
+# 两条线可以有不同的上限和窗口长度，且必然使用不同计费键
+reserve = quota.reserve("batch-2026-001", station, device,
+                        amount=8, ttl_seconds=5)
+if not reserve.accepted:        # 任一线不足 -> 两线都不变，拒绝也持久化
+    ...
+else:
+    outcome = quota.settle("batch-2026-001", actual=3)
+    # outcome.released == 5：两线各立即释放 5 个未用单位；
+    # 实际用量 3 仍按预留时刻计入各自窗口，到各自原定到期时间退出
+```
+
+也可直接用底层 `FileStorage.reserve / settle`（传入两条线各自的计费键、
+上限、窗口长度）。
+
+### 6.2 语义保证
+
+- **原子受理**：在 `RLock + flock` 临界区内同时检查两条移动窗口；两边都有
+  足够额度才受理，待结算预留同时占用两边；任一边不足则两边都不变
+  （拒绝结果带原因 `station/device/quotas_insufficient` 并同样落盘）。
+- **有效期约束**：预留量必须是正整数；`ttl` 必须为正且不超过任一窗口长度
+  （`ttl == 窗口长度` 允许）。
+- **结算**：实际用量可取 `0..预留量`；未受理/被拒绝/未知请求号不能结算
+  （抛 `ReservationError`）。结算立即在两线释放未用部分，实际用量按
+  **预留时刻**计入各自窗口，到各自窗口原定时间退出。
+- **逾期**：到截止时刻仍未结算的预留，两线全部自动释放（惰性，读时判定，
+  无需后台任务）；此后结算返回 `status="expired"` 且不再变动任何额度。
+  `now == deadline` 仍算有效（到期判定是严格大于）。
+- **幂等重试**：所有裁定（受理、拒绝、applied/expired 结算）都以请求号持久
+  化。重开目录后用相同请求号与相同参数重试，返回原结果（含原先的额度拒绝
+  与结算结果），`replayed=True`，即使预留已结束、用量已过期并被压缩回收，
+  重试也不会再占用或释放额度。
+- **冲突**：已有请求号的预留参数与原请求不一致，或对已结算请求改报实际
+  用量，抛 `ReservationConflict`，额度保持原状态。
+- **额度共用**：普通扣款（`acquire_entry` / `deduct`）与预留占用同一条
+  计费键的同一额度，窗口视图在每次读取时把台账中的占用/用量与普通扣款合并。
+
+### 6.3 持久化与断电安全
+
+预留与结算不写入 `window.log`，而是写入独立的 `requests.log` 台账，复用与
+窗口日志相同的 `[u32 长度][BODY][u32 CRC32]` 帧封装（魔数 `LMW1`，
+帧类型 `2=受理预留 / 3=结算 / 4=拒绝预留`）。一次预留或一次结算就是**一次
+原子追加**，因此“两级同时生效”只有一个提交点：断电导致的部分字节在恢复时
+作为断尾被 CRC/长度检查识别并截断，不可能只在一条线上生效。
+
+- 受理/拒绝帧持久化全部入参（两个计费键、两条线的上限与窗口、预留量、ttl、
+  截止时刻），使重放既能返回原裁定，又能检测参数冲突；拒绝帧永久保留。
+- 恢复时顺序回放台账重建内存预留表；结算帧带 `applied/expired` 标志与原
+  截止时刻，因此即使窗口数据已被压缩回收，逾期/已结算状态仍可判定。
+- 压缩只重写 `window.log`，**从不删除 `requests.log`**，所以压缩与回收后
+  重试依旧返回原结果；台账仅在显式 `reset()`/`clear(key)` 时重写。
+- 快照在持锁时复制“普通扣款 + 当前可见的预留占用/用量”的合并视图并钉住
+  时间，因此同一份只读快照查站点和设备时，两边余量对应同一打开时刻；压缩
+  换文件后已打开的快照仍可用其内存副本查询。
+
+### 6.4 并发
+
+同一目录可被多个进程同时预留、结算、普通扣款与查询：线程间由实例
+`RLock` 串行，进程间由 `lock` 文件的 `flock` 串行；每个临界区入口都会先
+增量同步他方追加的窗口帧与台账帧（含 inode 变更后的全量重建），查询只能
+看到已 `fsync` 提交的结果。
+
+## 7. 验收结果（本容器实测）
 
 - `tests/storage/test_file.py`：22 个 pytest 用例全部通过（0.5s 级，
   含重开原到期、断尾/垃圾恢复、线程竞速、快照钉时、压缩、门面）。
+- `tests/storage/test_reservation.py`：预留/结算专用用例全部通过，覆盖
+  两级原子受理与拒绝原因、结算释放与按预留时刻计窗、逾期自动释放与
+  `expired` 结算、幂等重放（含重开、过期、压缩后）、参数/用量冲突、
+  快照钉时、台账断尾/垃圾/临时文件恢复、线程与多进程竞速。
+- `scripts/acceptance_reservation.py`：多进程预留/结算/普通扣款交错，
+  中途 `SIGKILL` 全部工作进程模拟断电，再压缩交错并恢复；独立的磁盘回放
+  oracle 核对两条线的窗口用量，全部检查通过（可重复运行）。
 - `scripts/acceptance_persistent_window.py`：按题设参数在本环境完整运行
   （16 账户、`100/1s`、双写入线程各持独立句柄、旧快照全程保留、
   达到 16000 允许后在写入重叠中连续压缩 29 轮）：

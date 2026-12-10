@@ -10,6 +10,10 @@ from __future__ import annotations
 from .file import (  # noqa: F401
     CompactionResult,
     FileStorage,
+    ReservationConflict,
+    ReservationError,
+    ReserveOutcome,
+    SettleOutcome,
     WindowSnapshot,
     open_snapshot,
 )
@@ -21,6 +25,7 @@ from .persistent import (  # noqa: F401
     PersistentStorage,
     RuleSnapshot,
 )
+from .reservation import QuotaRule, ReservationQuota  # noqa: F401
 
 __all__ = [
     "CompactionResult",
@@ -30,7 +35,13 @@ __all__ = [
     "PersistentMovingWindow",
     "PersistentMovingWindowStorage",
     "PersistentStorage",
+    "QuotaRule",
+    "ReservationConflict",
+    "ReservationError",
+    "ReservationQuota",
+    "ReserveOutcome",
     "RuleSnapshot",
+    "SettleOutcome",
     "WindowSnapshot",
     "open_snapshot",
 ]
